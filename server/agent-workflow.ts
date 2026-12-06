@@ -174,6 +174,37 @@ export const incidentAgent = inngest.createFunction(
                 : "Recovery not added yet",
           );
         });
+
+        let check = 0;
+        while (true) {
+          const latest = await step.run(
+            `read-event-sequence-${cycle}-${check}`,
+            () => getRun(runId),
+          );
+
+          if (
+            [
+              "completed",
+              "failed",
+              "cancelled",
+              "escalated",
+              "superseded",
+            ].includes(latest.status)
+          ) {
+            return;
+          }
+
+          if (latest.eventSequence > state.eventSequence) {
+            break;
+          }
+          check++;
+          await step.waitForEvent(`wait-for-service-${cycle}-${check}`, {
+            event: "incident/updated",
+            if: `async.data.runId == "${runId}"`,
+            timeout: "10s",
+          });
+        }
+        continue;
       }
 
       if (decision.action === "complete") {
@@ -184,13 +215,6 @@ export const incidentAgent = inngest.createFunction(
           setRun(runId, "completed", null, report),
         );
         return { report };
-      }
-
-      if (decision.action === "request_help") {
-        await step.run(`help-unavailable-${cycle}`, () =>
-          setRun(runId, "escalated", "Human help not created yet"),
-        );
-        return;
       }
 
       const actionId = `${runId}:${randomUUID()}`;
