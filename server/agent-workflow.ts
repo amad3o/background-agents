@@ -8,6 +8,9 @@ import {
   recordToolAction,
   setIteration,
   setRun,
+  getProposal,
+  proposeAction,
+  staleProposal,
 } from "./agent-data";
 import { chooseAction, writeReport } from "./agent-brain";
 import { checkoutServiceUrl } from "./observe";
@@ -221,10 +224,55 @@ export const incidentAgent = inngest.createFunction(
       const policy = actionPolicy[decision.action];
 
       if (policy === "approval") {
-        await step.run(`approval-unavailable-${cycle}`, () =>
-          setRun(runId, "escalated", "Approval gate is not built yet"),
+        const input = { expectedVersion: state.world.version };
+        const proposalId = await step.run(
+          `propose-action-${cycle}`,
+          async () => {
+            const proposal = await proposeAction(
+              environmentId,
+              runId,
+              actionId,
+              decision.action,
+              input,
+            );
+            return proposal.id;
+          },
         );
-        return;
+
+        let proposal = await step.run(`read-human-${cycle}`, () =>
+          getProposal(proposalId),
+        );
+
+        let check = 0;
+        while (proposal.status == "pending") {
+          check++;
+          await step.waitForEvent(`wait-for-human-${cycle}`, {
+            event: "agent/approval.decided",
+            if: `async.data.proposalId == "${proposalId}"`,
+            timeout: "10s",
+          });
+          proposal = await step.run(
+            `reconcile-human-cycle-${cycle}-${check}`,
+            () => getProposal(proposalId),
+          );
+        }
+        if (proposal.status != "approved") {
+          await step.run(`stop-after-human-${cycle}`, () =>
+            setRun(runId, "escalated", `Human decision: ${proposal.status}`),
+          );
+          return;
+        }
+
+        const fresh = await step.run(`recheck-approved-state-${cycle}`, () =>
+          agentState(environmentId, runId),
+        );
+
+        if (fresh.world.version !== input.expectedVersion) {
+          await step.run(`invalidate-approval-${cycle}`, () =>
+            staleProposal(proposalId),
+          );
+          continue;
+        }
       }
 
       const result = await step.run(`execute-action-${cycle}`, () => {
