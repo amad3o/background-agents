@@ -1,5 +1,4 @@
 import { inngest } from "./inngest";
-import { randomUUID } from "node:crypto";
 import {
   agentState,
   getRun,
@@ -79,6 +78,7 @@ export const incidentAgent = inngest.createFunction(
     id: "incident-agent",
     name: "Checkout incident agent",
     triggers: { event: "incident/opened" },
+    cancelOn: [{ event: "agent/run.cancelled", match: "data.runId" }],
   },
   async ({ event, step }) => {
     const { environmentId, runId, instanceId } = event.data;
@@ -142,7 +142,6 @@ export const incidentAgent = inngest.createFunction(
 
       if (
         decision.action === "wait" ||
-        decision.action === "request_help" ||
         (decision.action === "complete" && run.goalCondition)
       ) {
         if (decision.action === "complete") {
@@ -155,26 +154,14 @@ export const incidentAgent = inngest.createFunction(
             ),
           );
         }
-        if (decision.action === "request_help") {
-          await step.run(`defer-help-${cycle}`, () =>
-            logAgentActivity(
-              environmentId,
-              runId,
-              "human",
-              "Help is not ready yet",
-              { question: decision.detail },
-            ),
-          );
-        }
+
         await step.run(`wait-status-${cycle}`, () => {
           return setRun(
             runId,
             "waiting",
-            decision.action === "request_help"
-              ? "Help is not added yet"
-              : decision.action === "wait"
-                ? decision.reason
-                : "Recovery not added yet",
+            decision.action === "wait"
+              ? decision.reason
+              : "Recovery not added yet",
           );
         });
 
@@ -220,11 +207,14 @@ export const incidentAgent = inngest.createFunction(
         return { report };
       }
 
-      const actionId = `${runId}:${randomUUID()}`;
+      const actionId = `${runId}:${cycle}:${decision.action}`;
       const policy = actionPolicy[decision.action];
 
-      if (policy === "approval") {
-        const input = { expectedVersion: state.world.version };
+      if (policy === "approval" || policy === "help") {
+        const input =
+          policy === "help"
+            ? { question: decision.detail }
+            : { expectedVersion: state.world.version };
         const proposalId = await step.run(
           `propose-action-${cycle}`,
           async () => {
@@ -251,17 +241,21 @@ export const incidentAgent = inngest.createFunction(
             if: `async.data.proposalId == "${proposalId}"`,
             timeout: "10s",
           });
+
           proposal = await step.run(
             `reconcile-human-cycle-${cycle}-${check}`,
             () => getProposal(proposalId),
           );
         }
+
         if (proposal.status != "approved") {
           await step.run(`stop-after-human-${cycle}`, () =>
             setRun(runId, "escalated", `Human decision: ${proposal.status}`),
           );
           return;
         }
+
+        if (policy === "help") continue;
 
         const fresh = await step.run(`recheck-approved-state-${cycle}`, () =>
           agentState(environmentId, runId),
